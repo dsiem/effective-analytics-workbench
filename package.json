@@ -6,7 +6,7 @@
   "engines": {
     "node": ">=22.23.5 <23"
   },
-  "packageManager": "pnpm@11.29.0",
+  "packageManager": "pnpm@12.26.0",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "corepack pnpm -r run build && tsc -p tsconfig.build.json && vite build",
