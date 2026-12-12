@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Effect } from "effect";
 import type { SourceAssumption } from "../src/planner-contracts.js";
 import * as Scalar from "../src/scalar.js";
-import { validateSparkCatalog } from "../src/spark-catalog.js";
+import { describeTable, validateSparkCatalog } from "../src/spark-catalog.js";
 
 const source: SourceAssumption = {
   domain: "reports",
@@ -42,10 +42,10 @@ test("Spark describes each qualified table once and checks every declaration", (
   const error = Effect.runSync(
     Effect.flip(
       validateSparkCatalog(
-        (sql, args) => {
+        describeTable((sql, args) => {
           calls.push([sql, args]);
           return Effect.succeed(rows);
-        },
+        }),
         [
           source,
           {
@@ -61,8 +61,8 @@ test("Spark describes each qualified table once and checks every declaration", (
   assert.deepEqual(error.path, ["Join", "right", "Table"]);
   assert.deepEqual(calls, [
     [
-      "DESCRIBE TABLE EXTENDED IDENTIFIER(:table) AS JSON",
-      { table: "`spark_catalog`.`sales`.`order``summary`" },
+      "DESCRIBE TABLE EXTENDED IDENTIFIER(:p1) AS JSON",
+      ["`spark_catalog`.`sales`.`order``summary`"],
     ],
   ]);
 });

@@ -1,14 +1,15 @@
-import { Effect } from "effect";
+import type { Effect } from "effect";
 import {
-  decodeExactlyOne,
-  makePlans,
+  type ClosedStatement,
+  type Named,
   type Operations,
   type SqlValue,
   type TargetPlan,
 } from "./compute-plans.js";
-import type { SparkTarget } from "./planner.js";
-import type { Command, Query, Statement } from "./query.js";
-import { validateSparkCatalog } from "./spark-catalog.js";
+import type { CatalogError } from "./catalog.js";
+import type { PlanningError, PlanOptions, SparkTarget } from "./planner.js";
+import type { Statement } from "./query.js";
+import { makeSpark } from "./spark-compute.js";
 import { sparkParameterName } from "./sql-dialect.js";
 
 export type Parameters = Readonly<Record<string, SqlValue>>;
@@ -23,51 +24,35 @@ export type Plan<
   Target extends string = string,
 > = TargetPlan<Q, Target, { readonly dialect: "spark" }>;
 
-export type Compute<Target extends string, E> = Operations<
+export interface Compute<Target extends string, E> extends Operations<
   Target,
   { readonly dialect: "spark" },
   E
->;
+> {
+  /** Each execution shares one catalog observation per physical table. */
+  readonly planTogether: <
+    S extends Record<string, Exclude<ClosedStatement, { kind: "returning" }>>,
+  >(
+    statements: S,
+    options?: PlanOptions,
+  ) => Effect.Effect<
+    { [K in Named<S>]: Plan<S[K], Target> },
+    PlanningError | CatalogError | E
+  >;
+}
 
 export function make<const Target extends string, E>(
   executeSql: ExecuteSql<E>,
   target: SparkTarget & { readonly id: Target },
 ): Compute<Target, E> {
-  const { checked, planDynamic } = makePlans(
-    { ...target, dialect: "spark" },
-    {},
-    (sources) => validateSparkCatalog(executeSql, sources),
-  );
-  const submit = <Q extends Query | Command>(
-    plan: Plan<Q, Target>,
-    input: unknown,
-    kind: "read" | "command",
-  ) =>
-    Effect.gen(function* () {
-      const program = yield* checked(plan, kind);
-      const values = yield* program.encode(input);
-      const parameters = Object.fromEntries(
-        values.map((value, i) => [sparkParameterName(i), value] as const),
-      );
-      const rows = yield* executeSql(program.sql, parameters);
-      return { rows, decode: program.decode };
-    });
-
-  const execute = <Q extends Query>(plan: Plan<Q, Target>, input: unknown) =>
-    Effect.gen(function* () {
-      const { rows, decode } = yield* submit(plan, input, "read");
-      return yield* Effect.forEach(rows, decode);
-    });
-  return {
-    plan: planDynamic,
-    planDynamic,
-    run: (query, ...[input = {}]) =>
-      Effect.flatMap(planDynamic(query), (plan) => execute(plan, input)),
-    execute,
-    exactlyOne: (plan, input) =>
-      Effect.flatMap(submit(plan, input, "read"), ({ rows, decode }) =>
-        decodeExactlyOne(rows, decode),
+  return makeSpark(
+    (sql, values) =>
+      executeSql(
+        sql,
+        Object.fromEntries(
+          values.map((value, i) => [sparkParameterName(i), value]),
+        ),
       ),
-    write: (plan, input) => Effect.asVoid(submit(plan, input, "command")),
-  };
+    target,
+  );
 }

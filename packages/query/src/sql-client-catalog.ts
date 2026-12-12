@@ -18,7 +18,7 @@ interface TableDescription {
 const postgresColumns = `
   SELECT a.attname AS name,
          CASE WHEN t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace
-              THEN CASE t.typname WHEN 'bool' THEN 'boolean' ELSE t.typname END
+              THEN CASE t.typname WHEN 'bool' THEN 'boolean' WHEN 'float8' THEN 'double' ELSE t.typname END
          END AS type,
          a.attnotnull AND NOT EXISTS (
            SELECT 1 FROM pg_catalog.pg_constraint nn
@@ -45,6 +45,7 @@ const duckdbColumns = `
   SELECT c.column_name AS name,
          CASE c.data_type
            WHEN 'INTEGER' THEN 'int4' WHEN 'BIGINT' THEN 'int8'
+           WHEN 'DOUBLE' THEN 'double' WHEN 'DATE' THEN 'date' WHEN 'TIMESTAMP' THEN 'timestamp'
            WHEN 'BOOLEAN' THEN 'boolean' WHEN 'VARCHAR' THEN 'text'
            ELSE CASE WHEN c.data_type LIKE 'DECIMAL(%' THEN 'numeric' END
          END AS type,

@@ -81,7 +81,10 @@ export function resultItems(
     const origin = [...path, field];
     const value = columnValue(columns, field, origin);
     const output =
-      column.sqlType === "int8" || column.sqlType === "numeric"
+      column.sqlType === "int8" ||
+      column.sqlType === "numeric" ||
+      column.sqlType === "date" ||
+      column.sqlType === "timestamp"
         ? { sql: cast(dialect, value.sql, "text", origin) }
         : value;
     return selectItem(output, identifier(dialect, field, origin));
@@ -343,6 +346,50 @@ export function groupRows(
     },
     order: [],
   };
+}
+
+export function breakdownRows(
+  input: Select,
+  dimensions: (columns: Columns) => Columns,
+  measures: (columns: Columns) => Columns,
+  labels: readonly string[],
+  alias: () => string,
+): Select {
+  const query = inputFor(input, "Aggregate", alias);
+  const keys = dimensions(query.columns);
+  // Project keys first so GROUPING sees simple, distinct references, even
+  // for parameters, computed expressions or two keys over the same field.
+  const source = outputColumns(query, query.columns.keys());
+  const name = alias();
+  const items = Array.from(keys.values(), (value, i) =>
+    selectItem(value, `d${i}`),
+  );
+  const from = `(${statement(query, [...source.items, ...items], [])}) ${name}`;
+  const refs = Array.from(
+    keys.keys(),
+    (key, i) => [key, { sql: `${name}.d${i}` }] as const,
+  );
+  const sets = refs.map(([, value]) => `(${value.sql})`);
+  const cases = refs.map(
+    ([, value], i) => `WHEN GROUPING(${value.sql}) = 0 THEN ${labels[i]}`,
+  );
+  const columns = new Map<string, Value>([
+    ["dimension", { sql: `CASE ${cases.join(" ")} END` }],
+    ...refs,
+    ...measures(references(name, source.labels)),
+  ]);
+  // Spark resolves post-aggregation clauses against the expanded keys.
+  // Expose projected labels before callers filter or sort them.
+  return derived(
+    {
+      ...scan(query.dialect, from, columns),
+      aggregate: {
+        groupBy: [`GROUPING SETS (${sets.join(", ")})`],
+        having: [],
+      },
+    },
+    alias,
+  );
 }
 
 export function* joinRows(

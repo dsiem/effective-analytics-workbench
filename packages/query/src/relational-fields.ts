@@ -60,10 +60,11 @@ export function nullableField<C extends Column>(column: C): Scalar.Nullable<C> {
   return Scalar.nullable(column);
 }
 
-type Padded<F extends Fields> = {
+export type Padded<F extends Fields> = {
   readonly [K in keyof F]: Scalar.Nullable<F[K]>;
 };
-function paddedFields(fields: Fields): Fields {
+export function paddedFields<F extends Fields>(fields: F): Padded<F>;
+export function paddedFields(fields: Fields): Fields {
   return Object.freeze(
     Object.fromEntries(
       Object.entries(fields).map(([field, column]) => [

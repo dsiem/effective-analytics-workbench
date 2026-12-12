@@ -56,6 +56,24 @@ test("a portable report plans and executes on DuckDB", () =>
     ),
   ));
 
+test("preparation rejects a returning write before catalog access", () =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { compute } = yield* setup;
+        const items = Q.source("sales", ["main", "items"], { id: Scalar.int4 });
+        const insert = Q.insertInto(
+          items,
+          Q.values(items.fields, [{ id: 1 }]),
+          (row) => row,
+        );
+        // @ts-expect-error Untyped callers cannot prepare a returning write as a report.
+        const error = yield* Effect.flip(compute.prepare({ insert }));
+        assert.equal(error._tag, "PlanningError");
+      }),
+    ),
+  ));
+
 test("DuckDB stream consumers can use their transaction and roll back its writes", async () => {
   await Effect.runPromise(
     Effect.scoped(
@@ -463,6 +481,82 @@ test("a DuckDB file persists after scope exit and supports streaming after reope
           (yield* Effect.flip(compute.plan(insert)))._tag,
           "CatalogError",
         );
+      }),
+    ),
+  );
+});
+
+test("nested decimal defaults stay compact and short-circuit in either order", () =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { compute } = yield* setup;
+        const decimal = Scalar.nullable(Scalar.numeric);
+        const source = Q.values({ n: decimal }, [{ n: null }, { n: "7" }]);
+        const report = Q.select(source, ({ n }) => {
+          const defaults = Array.from({ length: 10 }, () => n);
+          const fallback = Q.literal(Scalar.numeric, "1.25");
+          return {
+            left: Q.coalesce(
+              defaults.reduce((a, b) => Q.coalesce(a, b)),
+              fallback,
+            ),
+            right: Q.coalesce(
+              defaults.reduceRight((a, b) => Q.coalesce(b, a)),
+              fallback,
+            ),
+          };
+        });
+        const plan = yield* compute.plan(report);
+        assert.ok(
+          plan.sql.length < 50_000,
+          `Unexpected SQL size ${plan.sql.length}`,
+        );
+        assert.deepEqual(yield* compute.execute(plan, {}), [
+          { left: "1.250000000", right: "1.250000000" },
+          { left: "7.000000000", right: "7.000000000" },
+        ]);
+      }),
+    ),
+  ));
+
+test("decimal coalesce rejects rounding only on the selected branch", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, compute } = yield* setup;
+        yield* sql`CREATE TABLE amounts (whole DECIMAL(38,0), fraction DECIMAL(38,18), small DECIMAL(8,2))`;
+        const decimal = Scalar.nullable(Scalar.numeric);
+        const amounts = Q.table(
+          Q.source("sales", ["main", "amounts"], {
+            whole: decimal,
+            fraction: decimal,
+            small: decimal,
+          }),
+        );
+        const forward = Q.select(amounts, (r) => ({
+          value: Q.coalesce(r.whole, r.fraction),
+        }));
+        const reverse = Q.select(amounts, (r) => ({
+          value: Q.coalesce(r.fraction, r.whole),
+        }));
+        yield* sql`INSERT INTO amounts VALUES (NULL, 1.123456789123456789, NULL)`;
+        for (const query of [forward, reverse]) {
+          const error = yield* Effect.flip(compute.run(query));
+          assert.match(String(error.cause), /Inexact decimal conversion/);
+        }
+        assert.deepEqual(
+          yield* compute.run(
+            Q.select(amounts, (r) => ({
+              value: Q.coalesce(r.small, r.fraction),
+            })),
+          ),
+          [{ value: "1.123456789123456789" }],
+        );
+        yield* sql`UPDATE amounts SET whole = 7`;
+        assert.deepEqual(yield* compute.run(forward), [{ value: "7" }]);
+        yield* sql`UPDATE amounts SET whole = NULL, fraction = NULL`;
+        assert.deepEqual(yield* compute.run(forward), [{ value: null }]);
       }),
     ),
   );

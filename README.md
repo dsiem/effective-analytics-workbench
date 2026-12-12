@@ -24,6 +24,10 @@ Use `localTable` for rows already in the browser. Use `interactiveTable` when yo
 
 [Try the table](https://dsiem.github.io/effective-analytics/table/) · [See the component](apps/table-playground/main.ts) · [Explore the controls](docs/table/)
 
+## Order Insights
+
+[Run Order Insights](apps/order-insights/) to compare order counts by priority and fulfillment status. One typed report runs locally with DuckDB fixtures or on a Databricks SQL warehouse against `samples.tpch.orders`.
+
 ## Effective Query
 
 Write a report against a typed relation. Decide where the rows come from when you run it. Here the report counts trips by pickup ZIP.
@@ -44,7 +48,7 @@ const report = Q.provide(pickups, Provider.bind(Trips, sample));
 type Row = Q.Row<typeof report>; // { readonly zip: string; readonly trips: bigint }
 ```
 
-With the [quickstart compute instance](packages/query/test/quickstart.ts), `compute.run(report)` returns an Effect that yields `[{ zip: "10001", trips: 2n }]`. Replace the sample with a table or a filtered query and reuse the same aggregation. Effective Query supports PostgreSQL, DuckDB and Spark SQL.
+With the [quickstart compute instance](packages/query/test/quickstart.ts), `compute.run(report)` returns an Effect that yields `[{ zip: "10001", trips: 2n }]`. Replace the sample with a table or a filtered query and reuse the same aggregation. Effective Query supports PostgreSQL, DuckDB and Spark SQL, including [Databricks SQL warehouses](packages/query/README.md#run-a-report-on-a-databricks-sql-warehouse).
 
 [Run queries in your browser](https://dsiem.github.io/effective-analytics/query/) · [Follow the walkthrough](packages/query/examples/walkthrough.md) · [Query guide](packages/query/)
 

@@ -107,3 +107,102 @@ test("Spark enforces plan ownership, access and engine capabilities", () => {
   if (identifier._tag === "PlanningError")
     assert.equal(identifier.reason, "InvalidIdentifier");
 });
+
+test("invalid calendar values, non-finite doubles and duplicate timestamps fail before submission", () => {
+  const compute = Spark.make(
+    () => Effect.die("Unexpected SQL execution"),
+    target,
+  );
+  const fields = {
+    at: Scalar.timestamp,
+    day: Scalar.date,
+    amount: Scalar.double,
+  };
+  const valid = { at: "2024-02-29 12:00:00", day: "2024-02-29", amount: 1.5 };
+  for (const data of [
+    [{ ...valid, day: "2023-02-29" }],
+    [{ ...valid, at: "2024-02-29 12:00:00Z" }],
+    [{ ...valid, at: "2024-02-29 24:00:00" }],
+    [{ ...valid, amount: Infinity }],
+    [valid, { ...valid, at: valid.at + ".000" }],
+  ]) {
+    const report = Q.values(fields, data, [["at"]]);
+    const error = Effect.runSync(Effect.flip(compute.run(report)));
+    assert.ok(error instanceof Compute.ExecutionError);
+    assert.equal(error.reason, "Input");
+  }
+});
+
+test("joint planning shares observations, checks every declaration and refreshes on retry", async () => {
+  let type = "int";
+  const calls: string[] = [];
+  const compute = Spark.make(
+    (_, parameters) =>
+      Effect.sync(() => {
+        calls.push(String(parameters.p1));
+        return [
+          {
+            json_metadata: JSON.stringify({
+              columns: [{ name: "id", type: { name: type }, nullable: false }],
+            }),
+          },
+        ];
+      }),
+    target,
+  );
+  const source = (table: string, id: typeof Scalar.int4 | typeof Scalar.int8) =>
+    Q.table(Q.source("reports", ["demo", table], { id }));
+  const events = source("events", Scalar.int4);
+  const conflict = compute.planTogether({
+    events,
+    other: source("events", Scalar.int8),
+  });
+  assert.equal(
+    (await Effect.runPromise(Effect.flip(conflict)))._tag,
+    "CatalogError",
+  );
+  assert.equal(calls.length, 1);
+
+  const batch = compute.planTogether({
+    events,
+    copy: events,
+    users: source("users", Scalar.int4),
+  });
+  await Effect.runPromise(batch);
+  assert.equal(calls.length, 3);
+  assert.equal(new Set(calls).size, 2);
+  type = "bigint";
+  assert.equal(
+    (await Effect.runPromise(Effect.flip(batch)))._tag,
+    "CatalogError",
+  );
+  type = "int";
+  await Effect.runPromise(batch);
+  assert.equal(calls.length, 6);
+});
+
+test("prepared reads retain their compute, input, cardinality and plan options", () => {
+  let submissions = 0;
+  const compute = Spark.make((_, args) => {
+    submissions++;
+    return Effect.succeed([{ id: args.p1 }]);
+  }, target);
+  const source = Q.select(Q.values({}, [{}]), () => ({
+    id: Q.param("id", Scalar.int4),
+  }));
+  const hidden = Symbol("metadata");
+  const reports = Effect.runSync(
+    compute.prepare(
+      { byId: source, 0: source, [hidden]: "metadata" },
+      { singleDomain: true },
+    ),
+  );
+  assert.deepEqual(Reflect.ownKeys(reports), ["0", "byId"]);
+  assert.equal(submissions, 0);
+  assert.equal(reports.byId.plan.explanation.singleDomain, true);
+  assert.deepEqual(Effect.runSync(reports.byId.exactlyOne({ id: 8 })), {
+    id: 8,
+  });
+  assert.deepEqual(Effect.runSync(reports[0].all({ id: 10 })), [{ id: 10 }]);
+  assert.equal(submissions, 2);
+});

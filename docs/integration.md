@@ -19,12 +19,14 @@ Follow `avg_fare` through the app.
    If you're adding a separate request, declare its inputs, result, and errors
    in [AppApi](../apps/taxi-workbench/contracts/src/api.ts). Both the server and the
    browser use this contract.
-2. **Calculate it.** In the [overview query](../apps/taxi-workbench/server/src/taxi/overview.ts),
-   add `MAX(fare_amount)` to the summary measures under `max_fare`. The
-   [snapshot](../apps/taxi-workbench/server/src/taxi/snapshot.ts) applies shared filters. The
-   [warehouse reader](../apps/taxi-workbench/server/src/warehouse.ts) decodes text values.
-   Decide what an empty selection means. Average fare uses `COALESCE` to display zero. If zero would mislead your readers,
-   allow `null` in the schema and display a label such as “No trips”.
+2. **Calculate it.** In the [overview reports](../apps/taxi-workbench/server/src/taxi/reports.ts),
+   add `max_fare: Q.coalesce(rows.max((trip) => trip.fare_amount), 0)` beside
+   `avg_distance` in the summary. Put a measure in `measures` only if every
+   breakdown needs it. The [trip selection](../apps/taxi-workbench/server/src/taxi/selection.ts)
+   defines the date and ZIP filters for both typed and SQL reads. The
+   [overview service](../apps/taxi-workbench/server/src/taxi/overview.ts) checks
+   the result against the contract. If zero would mislead readers, omit
+   `Q.coalesce`, allow `null` in the schema and display “No trips”.
 3. **Follow the request.** The [handler](../apps/taxi-workbench/server/src/routes.ts) serves
    `GET /api/overview`. The [client query](../apps/taxi-workbench/client/src/features/overview/query.ts)
    calls it with the applied filters. Adding a summary field needs no extra

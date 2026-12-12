@@ -1,13 +1,52 @@
 import { Cache, DateTime, Effect, Exit, Schema } from "effect";
 import { DatasetMetadata } from "@effective-analytics/taxi-contracts/dataset";
 import type { Filters } from "@effective-analytics/taxi-contracts/filters";
-import {
-  Daily,
-  Hourly,
-  Summary,
-  Zone,
-} from "@effective-analytics/taxi-contracts/overview";
-import { taxiQueryUnavailable, type TaxiSnapshot } from "./snapshot.js";
+import { Overview } from "@effective-analytics/taxi-contracts/overview";
+import * as Databricks from "@effective-analytics/query/databricks";
+import { unavailable } from "../errors.js";
+import { tripInput } from "./selection.js";
+import { snapshotReports } from "./reports.js";
+import type { TaxiSnapshot } from "./snapshot.js";
+
+const counts = <A extends { readonly trips: bigint }>({
+  trips,
+  ...row
+}: A) => ({ ...row, trips: Number(trips) });
+
+const prepare = (taxi: TaxiSnapshot) =>
+  Effect.gen(function* () {
+    const { sql, location, run } = yield* taxi;
+    const warehouse = Databricks.make(sql, {
+      catalogs: { taxi: location.catalog },
+    });
+    const { summary, breakdowns } = yield* run(
+      warehouse.prepare(snapshotReports(location)),
+    );
+    return (filters: Filters) =>
+      Effect.gen(function* () {
+        const input = tripInput(filters);
+        const [total, groups] = yield* Effect.all(
+          [run(summary.exactlyOne(input)), run(breakdowns.all(input))],
+          { concurrency: 2 },
+        );
+        const data = groups.map(counts);
+        return yield* Schema.decodeUnknownEffect(Overview)({
+          summary: counts(total),
+          daily: data.filter((r) => r.dimension === "day"),
+          hourly: data.filter((r) => r.dimension === "hour"),
+          zones: data.filter((r) => r.dimension === "zip"),
+          queriedAt: DateTime.formatIso(yield* DateTime.now),
+        }).pipe(
+          Effect.mapError((cause) =>
+            unavailable(
+              "warehouse",
+              "The trip report does not match the expected overview.",
+              cause,
+            ),
+          ),
+        );
+      });
+  });
 
 export const makeOverview = (taxi: TaxiSnapshot) =>
   Effect.gen(function* () {
@@ -26,7 +65,13 @@ export const makeOverview = (taxi: TaxiSnapshot) =>
               },
             }),
           );
-          return row ?? (yield* taxiQueryUnavailable());
+          return (
+            row ??
+            (yield* unavailable(
+              "warehouse",
+              "The trip snapshot has no metadata.",
+            ))
+          );
         }),
       {
         capacity: 1,
@@ -34,84 +79,15 @@ export const makeOverview = (taxi: TaxiSnapshot) =>
       },
     );
     const metadata = Cache.get(metadataCache, "dataset");
+    const prepared = yield* prepare(taxi).pipe(
+      Effect.cachedWithTTL((exit) => (Exit.isSuccess(exit) ? "5 minutes" : 0)),
+    );
     const overviewCache = yield* Cache.makeWith(
       (filters: Filters) =>
-        Effect.gen(function* () {
-          const { sql, source, read } = yield* taxi;
-          const trips = sql`CAST(COUNT(*) AS DOUBLE)`;
-          const revenue = sql`CAST(COALESCE(SUM(fare_amount), 0) AS DOUBLE)`;
-          const avg_fare = sql`CAST(COALESCE(AVG(fare_amount), 0) AS DOUBLE)`;
-          return yield* Effect.all(
-            {
-              summary: read(
-                Schema.toCodecStringTree(Summary),
-                source.aggregate({
-                  filters,
-                  measures: {
-                    trips,
-                    revenue,
-                    avg_fare,
-                    avg_distance: sql`CAST(COALESCE(AVG(trip_distance), 0) AS DOUBLE)`,
-                    avg_duration: sql`CAST(COALESCE(AVG(timestampdiff(SECOND, tpep_pickup_datetime, tpep_dropoff_datetime) / 60.0), 0) AS DOUBLE)`,
-                  },
-                }),
-              ).pipe(
-                Effect.map(
-                  (rows) =>
-                    rows[0] ?? {
-                      trips: 0,
-                      revenue: 0,
-                      avg_fare: 0,
-                      avg_distance: 0,
-                      avg_duration: 0,
-                    },
-                ),
-              ),
-              daily: read(
-                Schema.toCodecStringTree(Daily),
-                source.aggregate({
-                  filters,
-                  dimensions: {
-                    day: sql`CAST(CAST(tpep_pickup_datetime AS DATE) AS STRING)`,
-                  },
-                  measures: { trips, revenue },
-                  orderBy: [sql`day`],
-                }),
-              ),
-              hourly: read(
-                Schema.toCodecStringTree(Hourly),
-                source.aggregate({
-                  filters,
-                  dimensions: {
-                    hour: sql`CAST(HOUR(tpep_pickup_datetime) AS DOUBLE)`,
-                  },
-                  measures: { trips, avg_fare },
-                  orderBy: [sql`hour`],
-                }),
-              ),
-              zones: read(
-                Schema.toCodecStringTree(Zone),
-                source.aggregate({
-                  filters,
-                  dimensions: {
-                    zip: sql`COALESCE(CAST(pickup_zip AS STRING), 'Unknown')`,
-                  },
-                  measures: { trips, revenue, avg_fare },
-                  orderBy: [sql`trips DESC`],
-                }),
-              ),
-            },
-            { concurrency: 3 },
-          ).pipe(
-            Effect.flatMap((data) =>
-              Effect.map(DateTime.now, (now) => ({
-                ...data,
-                queriedAt: DateTime.formatIso(now),
-              })),
-            ),
-            Effect.withSpan("analytics.overview"),
-          );
-        }),
+        prepared.pipe(
+          Effect.flatMap((execute) => execute(filters)),
+          Effect.withSpan("analytics.overview"),
+        ),
       {
         capacity: 64,
         timeToLive: (exit) => (Exit.isSuccess(exit) ? "60 seconds" : 0),

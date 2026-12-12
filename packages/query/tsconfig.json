@@ -16,6 +16,7 @@
     "skipLibCheck": true,
     "paths": {
       "@effective-analytics/query": ["./src/index.ts"],
+      "@effective-analytics/query/databricks": ["./src/databricks.ts"],
       "@effective-analytics/query/duckdb": ["./src/duckdb.ts"]
     },
     "plugins": [

@@ -9,7 +9,8 @@ import {
   type SourceAssumption,
 } from "./planner.js";
 import type { CatalogError } from "./catalog.js";
-import type { Fields } from "./ir.js";
+import type { Fields, SqlType, Wire } from "./ir.js";
+import * as Scalar from "./scalar.js";
 import { dialectName, sqlTypeName } from "./sql-dialect.js";
 import { encodeFixedDecimal, numericKey, numericPattern } from "./numeric.js";
 import {
@@ -46,7 +47,7 @@ export function decodeExactlyOne<A, E, R>(
     : Effect.fail(new CardinalityError({ actual: rows.length }));
 }
 
-export type SqlValue = string | number | boolean | null;
+export type SqlValue = Wire[SqlType] | null;
 
 declare const planBrand: unique symbol;
 declare const targetBrand: unique symbol;
@@ -64,7 +65,7 @@ export interface TargetPlan<
       readonly access: SqlTarget["access"];
     };
 }
-type ClosedStatement = Statement<Fields, never, never>;
+export type ClosedStatement = Statement<Fields, never, never>;
 type ClosedRead = Query<Fields, never, never>;
 type RunInput<Q extends ClosedRead> = keyof Input<Q> extends never
   ? [input?: Input<Q>]
@@ -83,12 +84,117 @@ type PlanStatement<
   PlanningError | CatalogError | E
 >;
 
+export interface Prepared<
+  Q extends ClosedRead,
+  Target extends string,
+  Info extends object,
+  E,
+> {
+  readonly plan: TargetPlan<Q, Target, Info>;
+  readonly all: (
+    ...args: RunInput<Q>
+  ) => Effect.Effect<ReadonlyArray<Row<Q>>, ExecutionError | E, Services<Q>>;
+  readonly exactlyOne: (
+    ...args: RunInput<Q>
+  ) => Effect.Effect<
+    Row<Q>,
+    CardinalityError | ExecutionError | E,
+    Services<Q>
+  >;
+}
+
+export type Named<S> = Extract<keyof S, string | number>;
+
+// JS records expose own enumerable string keys (including numeric property names).
+// TypeScript cannot retain the per-key result of a heterogeneous traversal.
+export function planRecord<
+  S extends Record<string, ClosedStatement>,
+  Target extends string,
+  Info extends object,
+  E,
+>(
+  statements: S,
+  plan: PlanStatement<Target, Info, E, ClosedStatement>,
+  options?: PlanOptions,
+) {
+  return Effect.map(
+    Effect.forEach(Object.entries(statements), ([key, statement]) =>
+      Effect.map(plan(statement, options), (value) => [key, value] as const),
+    ),
+    (entries) =>
+      Object.fromEntries(entries) as {
+        [K in Named<S>]: TargetPlan<S[K], Target, Info>;
+      },
+  );
+}
+
+export function prepareReads<Target extends string, Info extends object, E>(
+  planner: () => PlanStatement<Target, Info, E, ClosedStatement>,
+  execute: <Q extends ClosedRead>(
+    plan: TargetPlan<Q, Target, Info>,
+    input: unknown,
+  ) => Effect.Effect<ReadonlyArray<Row<Q>>, ExecutionError | E, Services<Q>>,
+  exactlyOne: <Q extends ClosedRead>(
+    plan: TargetPlan<Q, Target, Info>,
+    input: unknown,
+  ) => Effect.Effect<
+    Row<Q>,
+    CardinalityError | ExecutionError | E,
+    Services<Q>
+  >,
+) {
+  return <S extends Record<string, ClosedRead>>(
+    reports: S,
+    options?: PlanOptions,
+  ) =>
+    Effect.gen(function* () {
+      const planRead = planner();
+      const prepared = yield* Effect.forEach(
+        Object.entries(reports),
+        ([name, report]) => {
+          if (!isStatement(report) || report.kind !== "read")
+            return Effect.fail(
+              new PlanningError({
+                reason: "InvalidExpression",
+                path: [],
+                message: `Expected a read query for ${name}`,
+              }),
+            );
+          return Effect.map(
+            planRead(report, options),
+            (
+              plan,
+            ): readonly [string, Prepared<ClosedRead, Target, Info, E>] => [
+              name,
+              {
+                plan,
+                all: (input: unknown = {}) => execute(plan, input),
+                exactlyOne: (input: unknown = {}) => exactlyOne(plan, input),
+              },
+            ],
+          );
+        },
+      );
+      return Object.fromEntries(prepared) as {
+        [K in Named<S>]: Prepared<S[K], Target, Info, E>;
+      };
+    });
+}
+
 export interface Operations<
   Target extends string,
   Info extends object,
   E,
   Supported extends Statement = Query | Command,
 > {
+  /** Bind each named read to its plan and owning compute once. */
+  readonly prepare: <S extends Record<string, ClosedRead>>(
+    reports: S,
+    options?: PlanOptions,
+  ) => Effect.Effect<
+    { [K in Named<S>]: Prepared<S[K], Target, Info, E> },
+    PlanningError | CatalogError | E
+  >;
   readonly plan: PlanStatement<
     Target,
     Info,
@@ -132,12 +238,18 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const validSqlValue = (
-  type: string,
+  type: SqlType,
   nullable: boolean,
   value: unknown,
 ): value is SqlValue => {
   if (value === null) return nullable;
   switch (type) {
+    case "date":
+      return Schema.is(Scalar.date.schema)(value);
+    case "timestamp":
+      return Schema.is(Scalar.timestamp.schema)(value);
+    case "double":
+      return typeof value === "number" && Number.isFinite(value);
     case "text":
       return (
         typeof value === "string" &&
@@ -160,8 +272,6 @@ const validSqlValue = (
     }
     case "numeric":
       return typeof value === "string" && numericPattern.test(value);
-    default:
-      return false;
   }
 };
 
@@ -229,6 +339,8 @@ const encode = (compiled: CompiledQuery, input: unknown) =>
           if (typeof value !== "string") return value;
           if (type === "int8") return BigInt(value).toString();
           if (type === "numeric") return numericKey(value);
+          if (type === "timestamp" && value.includes("."))
+            return value.replace(/0+$/, "").replace(/\.$/, "");
           return value;
         });
         if (tuple.some((value) => value === undefined || value === null)) {
@@ -245,7 +357,9 @@ const encode = (compiled: CompiledQuery, input: unknown) =>
     return values;
   });
 
-const decode = (compiled: CompiledQuery, row: unknown) =>
+export type ReadCell = (type: SqlType, value: unknown) => unknown;
+
+const decode = (compiled: CompiledQuery, row: unknown, readCell: ReadCell) =>
   Effect.gen(function* () {
     if (typeof row !== "object" || row === null)
       return yield* invalid(
@@ -263,7 +377,7 @@ const decode = (compiled: CompiledQuery, row: unknown) =>
           "Decode",
         );
       const decoded = yield* Schema.decodeUnknownEffect(column.schema)(
-        value,
+        readCell(column.sqlType, value),
       ).pipe(
         Effect.mapError((cause) =>
           invalid(`Invalid result field ${name}`, cause, "Decode"),
@@ -297,6 +411,7 @@ export function makePlans<
   configured: Target & { readonly id: Id },
   metadata: Metadata,
   validate: (sources: readonly SourceAssumption[]) => Effect.Effect<void, E>,
+  readCell: ReadCell = (_, value) => value,
 ) {
   type Info = Metadata & { readonly dialect: TargetDialect<Target> };
   const target = {
@@ -337,36 +452,38 @@ export function makePlans<
           Services<Q>
         >,
       decode: (row: unknown) =>
-        decode(compiled, row) as Effect.Effect<
+        decode(compiled, row, readCell) as Effect.Effect<
           Row<Q>,
           ExecutionError,
           Services<Q>
         >,
     });
   };
-  const planDynamic = <Q extends Statement>(query: Q, options?: PlanOptions) =>
-    Effect.gen(function* () {
-      if (!isStatement(query))
-        return yield* new PlanningError({
-          reason: "InvalidExpression",
-          path: [],
-          message: "Query was not created by this package",
-        });
-      const compiled = yield* Effect.fromResult(
-        compile(query.node, target, options),
-      );
-      yield* validate(compiled.sources);
-      const plan = Object.freeze({
-        kind: query.kind,
-        sql: compiled.sql,
-        explanation: freezeExplanation({
-          ...compiled.explanation,
-          ...metadata,
-          access: target.access,
-        }),
-      }) as TargetPlan<Q, Id, Info>;
-      plans.set(plan, compiled);
-      return plan;
-    });
-  return { checked, planDynamic };
+  const planWith =
+    (check: typeof validate) =>
+    <Q extends Statement>(query: Q, options?: PlanOptions) =>
+      Effect.gen(function* () {
+        if (!isStatement(query))
+          return yield* new PlanningError({
+            reason: "InvalidExpression",
+            path: [],
+            message: "Query was not created by this package",
+          });
+        const compiled = yield* Effect.fromResult(
+          compile(query.node, target, options),
+        );
+        yield* check(compiled.sources);
+        const plan = Object.freeze({
+          kind: query.kind,
+          sql: compiled.sql,
+          explanation: freezeExplanation({
+            ...compiled.explanation,
+            ...metadata,
+            access: target.access,
+          }),
+        }) as TargetPlan<Q, Id, Info>;
+        plans.set(plan, compiled);
+        return plan;
+      });
+  return { checked, planDynamic: planWith(validate), planWith };
 }

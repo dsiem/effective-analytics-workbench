@@ -105,7 +105,28 @@ export function sparkPlanning(
     yield* spark.plan(byId);
     // @ts-expect-error Spark writes cannot return rows.
     yield* spark.plan(Q.insertInto(table, bound, (row) => row));
-    const plan = yield* spark.plan(bound);
+    // @ts-expect-error A batch cannot return its catalog-bound planner.
+    spark.planTogether((plan) => Effect.succeed(plan));
+    // @ts-expect-error Every report in a batch needs a provider.
+    spark.planTogether({ byId });
+    // @ts-expect-error Spark batches cannot contain returning writes.
+    spark.planTogether({ insert: Q.insertInto(table, bound, (row) => row) });
+    const hidden = Symbol("metadata");
+    const batch = yield* spark.planTogether({ plan: bound, [hidden]: bound });
+    // @ts-expect-error Only enumerable string and numeric names are planned.
+    spark.execute(batch[hidden], { id: 1n });
+    const { plan } = batch;
+    const reports = yield* spark.prepare({ users: bound, [hidden]: bound });
+    // @ts-expect-error Symbol metadata is not a report.
+    reports[hidden].all();
+    // @ts-expect-error Every prepared read must have its sources.
+    spark.prepare({ byId });
+    // @ts-expect-error The input required by the report survives preparation.
+    reports.users.all();
+    // @ts-expect-error A prepared report still requires a bigint parameter.
+    reports.users.exactlyOne({ id: 1 });
+    const user = yield* reports.users.exactlyOne({ id: 1n });
+    user.id satisfies bigint;
     // @ts-expect-error A PostgreSQL compute cannot execute a Spark plan.
     yield* postgres.execute(plan, { id: 1n });
     // @ts-expect-error Spark execution requires the declared bigint parameter.

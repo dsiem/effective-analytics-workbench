@@ -1,8 +1,8 @@
 import { Effect, Schema } from "effect";
 import { CatalogError, type CatalogField, fieldMismatch } from "./catalog.js";
 import type { SourceAssumption } from "./planner-contracts.js";
-import type { ExecuteSql } from "./spark.js";
-import { identifier, sqlTypeName } from "./sql-dialect.js";
+import type { ExecuteOrdered } from "./spark-compute.js";
+import { identifier, sparkParameterName, sqlTypeName } from "./sql-dialect.js";
 
 const column = Schema.Struct({
   name: Schema.String,
@@ -32,22 +32,31 @@ function mismatch(source: SourceAssumption, message: string) {
   });
 }
 
+export const describeTable =
+  <E>(execute: ExecuteOrdered<E>) =>
+  (table: string) =>
+    execute(
+      `DESCRIBE TABLE EXTENDED IDENTIFIER(:${sparkParameterName(0)}) AS JSON`,
+      [table],
+    );
+
+export const catalogObservations = () =>
+  new Map<string, ReadonlyMap<string, CatalogField>>();
+
 export function validateSparkCatalog<E>(
-  execute: ExecuteSql<E>,
+  describe: (table: string) => Effect.Effect<readonly object[], E>,
   sources: readonly SourceAssumption[],
+  shared?: ReturnType<typeof catalogObservations>,
 ) {
   return Effect.gen(function* () {
-    const observations = new Map<string, ReadonlyMap<string, CatalogField>>();
+    const observations = shared ?? catalogObservations();
     for (const source of sources) {
       const table = [source.database, ...source.table]
         .map((name) => identifier("spark", name, source.path))
         .join(".");
       let columns = observations.get(table);
       if (!columns) {
-        const rows = yield* execute(
-          "DESCRIBE TABLE EXTENDED IDENTIFIER(:table) AS JSON",
-          { table },
-        );
+        const rows = yield* describe(table);
         const [row] = yield* describeResult(rows).pipe(
           Effect.mapError(() =>
             mismatch(source, "Invalid Spark table metadata"),

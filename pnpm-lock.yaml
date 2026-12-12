@@ -49,6 +49,31 @@ importers:
         specifier: 4.23.15
         version: 4.23.15
 
+  apps/order-insights:
+    dependencies:
+      '@duckdb/node-api':
+        specifier: 2.0.1-r.1
+        version: 2.0.1-r.1
+      '@effective-analytics/query':
+        specifier: workspace:*
+        version: link:../../packages/query
+      '@effective-analytics/sql-warehouse':
+        specifier: workspace:*
+        version: link:../../packages/sql-warehouse
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
+    devDependencies:
+      '@types/node':
+        specifier: 22.20.7
+        version: 22.20.7
+      tsx:
+        specifier: 4.23.15
+        version: 4.23.15
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
   apps/query-playground:
     dependencies:
       '@effective-analytics/query':
@@ -113,6 +138,9 @@ importers:
       '@effective-analytics/genie-client':
         specifier: workspace:*
         version: link:../../packages/genie-client
+      '@effective-analytics/query':
+        specifier: workspace:*
+        version: link:../../packages/query
       '@effective-analytics/sql-warehouse':
         specifier: workspace:*
         version: link:../../packages/sql-warehouse
@@ -165,6 +193,9 @@ importers:
         specifier: 8.4.2
         version: 8.4.2(@types/node@22.20.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)
     devDependencies:
+      '@duckdb/node-api':
+        specifier: 2.0.1-r.1
+        version: 2.0.1-r.1
       '@electric-sql/pglite':
         specifier: 0.6.3
         version: 0.6.3
@@ -207,6 +238,9 @@ importers:
       '@effect/tsgo':
         specifier: 0.76.2
         version: 0.76.2
+      '@effective-analytics/sql-warehouse':
+        specifier: workspace:*
+        version: link:../sql-warehouse
       '@electric-sql/pglite':
         specifier: 0.6.3
         version: 0.6.3

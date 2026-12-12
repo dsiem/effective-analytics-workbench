@@ -1,6 +1,16 @@
 import type { Schema } from "effect";
 
-export type SqlType = "text" | "int4" | "int8" | "numeric" | "boolean";
+export interface Wire {
+  readonly text: string;
+  readonly int4: number;
+  readonly int8: string;
+  readonly numeric: string;
+  readonly boolean: boolean;
+  readonly date: string;
+  readonly timestamp: string;
+  readonly double: number;
+}
+export type SqlType = keyof Wire;
 export type Representation = SqlType | symbol;
 export interface ColumnStorage {
   readonly sqlType: SqlType;
@@ -71,12 +81,14 @@ export type ScalarCall =
     }
   | {
       readonly _tag: "ScalarCall";
-      readonly operator: "not";
+      readonly operator: "not" | "dateOf" | "hour";
       readonly args: readonly [Expression];
     }
   | {
       readonly _tag: "ScalarCall";
       readonly operator:
+        | "timestampDiffSeconds"
+        | "coalesce"
         | "ne"
         | "lt"
         | "lte"
@@ -181,6 +193,14 @@ export type RelNode = Output &
         readonly operator: SetOperator;
         readonly left: RelNode;
         readonly right: RelNode;
+      }
+    | {
+        readonly _tag: "Breakdowns";
+        readonly input: RelNode;
+        readonly binder: symbol;
+        readonly group: Projection;
+        readonly aggregateScope: symbol;
+        readonly projection: Projection;
       }
     | (GroupOperation & {
         readonly input: RelNode;

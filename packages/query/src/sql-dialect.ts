@@ -36,6 +36,9 @@ const typeNames = {
   // search_path. The name text needs an explicit schema.
   postgres: {
     text: "pg_catalog.text",
+    date: "date",
+    timestamp: "timestamp",
+    double: "double precision",
     int4: "int",
     int8: "bigint",
     numeric: "numeric",
@@ -43,6 +46,9 @@ const typeNames = {
   },
   duckdb: {
     text: "VARCHAR",
+    date: "DATE",
+    timestamp: "TIMESTAMP",
+    double: "DOUBLE",
     int4: "INTEGER",
     int8: "BIGINT",
     numeric: fixedDecimals.duckdb.sqlType,
@@ -50,6 +56,9 @@ const typeNames = {
   },
   spark: {
     text: "STRING",
+    date: "DATE",
+    timestamp: "TIMESTAMP_NTZ",
+    double: "DOUBLE",
     int4: "INT",
     int8: "BIGINT",
     numeric: fixedDecimals.spark.sqlType,
@@ -120,7 +129,7 @@ export function aggregateSql(
 ): string {
   if (dialect === "postgres") return `pg_catalog.${name}(${argument})`;
   if (dialect === "duckdb") {
-    if (name === "avg") {
+    if (name === "avg" && type !== "double") {
       // decimal_average keeps its input scale. Adding decimal zero widens
       // integer and low-scale inputs while preserving higher-scale decimals.
       return `system.main.decimal_average(${argument} + ${duckdbDecimalZero})`;

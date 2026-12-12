@@ -319,3 +319,74 @@ export type PromotedSummary = Assert<
     { readonly total: bigint | string | null }
   >
 >;
+
+const at = Q.param("at", Scalar.timestamp);
+const optionalAt = Q.param("optionalAt", Scalar.nullable(Scalar.timestamp));
+const measure = Q.param("measure", Scalar.double);
+const optionalMeasure = Q.param(
+  "optionalMeasure",
+  Scalar.nullable(Scalar.double),
+);
+const elapsedQuery = Q.select(rows, () => ({
+  hour: Q.hour(at),
+  nullableHour: Q.hour(optionalAt),
+  seconds: Q.timestampDiffSeconds(at, at),
+  nullableSeconds: Q.timestampDiffSeconds(at, optionalAt),
+  ratio: Q.divide(measure, measure),
+  nullableRatio: Q.divide(measure, optionalMeasure),
+  defaulted: Q.coalesce(optionalMeasure, measure),
+  retained: Q.coalesce(measure, optionalMeasure),
+  nullable: Q.coalesce(optionalMeasure, optionalMeasure),
+  stamp: Q.coalesce(optionalAt, at),
+}));
+export type ElapsedContracts = [
+  Assert<
+    Equal<
+      Q.Row<typeof elapsedQuery>,
+      {
+        readonly hour: number;
+        readonly nullableHour: number | null;
+        readonly seconds: number;
+        readonly nullableSeconds: number | null;
+        readonly ratio: number;
+        readonly nullableRatio: number | null;
+        readonly defaulted: number;
+        readonly retained: number;
+        readonly nullable: number | null;
+        readonly stamp: string;
+      }
+    >
+  >,
+  Assert<
+    Equal<
+      Q.Input<typeof elapsedQuery>,
+      {
+        readonly at: string;
+        readonly optionalAt: string | null;
+        readonly measure: number;
+        readonly optionalMeasure: number | null;
+      }
+    >
+  >,
+];
+// @ts-expect-error hour requires a timestamp, not a calendar date
+Q.hour(Q.param("day", Scalar.date));
+// @ts-expect-error timestamp differences need two timestamps
+Q.timestampDiffSeconds(at, measure);
+// @ts-expect-error floating division requires two double operands
+Q.divide(measure, one);
+// @ts-expect-error exact numeric division cannot accept a double denominator
+Q.divide(decimal, measure);
+// @ts-expect-error coalesce requires the same SQL storage type
+Q.coalesce(optionalMeasure, one);
+
+// @ts-expect-error a numeric default for a double must be a number
+Q.coalesce(optionalMeasure, "zero");
+// @ts-expect-error an int8 requires a bigint fallback
+Q.coalesce(big, 0);
+// @ts-expect-error an untyped divisor is only accepted for floating point division
+Q.divide(big, 2);
+const literalFallback = Q.coalesce(optionalMeasure, 0);
+export type NonNullDefault = Assert<
+  Equal<typeof literalFallback.column.schema.Type, number>
+>;

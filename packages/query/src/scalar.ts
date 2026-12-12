@@ -1,17 +1,9 @@
 import { Schema } from "effect";
-import type { Column, Representation, SqlType } from "./ir.js";
+import type { Column, Representation, SqlType, Wire } from "./ir.js";
 import { numericPattern } from "./numeric.js";
 
 const descriptorType: unique symbol = Symbol("Scalar");
 const descriptors = new WeakSet<object>();
-interface Wire {
-  readonly text: string;
-  readonly int4: number;
-  readonly int8: string;
-  readonly numeric: string;
-  readonly boolean: boolean;
-}
-
 export interface Scalar<
   T extends SqlType,
   S extends Schema.Top,
@@ -72,7 +64,7 @@ export function make<T extends SqlType, S extends Schema.Top>(
   representation: T | symbol = Symbol(sqlType),
 ): Scalar<T, S> {
   if (
-    !["text", "int4", "int8", "numeric", "boolean"].includes(sqlType) ||
+    !Object.hasOwn(builtins, sqlType) ||
     (typeof representation !== "symbol" && representation !== sqlType) ||
     !Schema.isSchema(schema)
   )
@@ -139,3 +131,36 @@ export const numeric = builtin(
   "numeric",
   Schema.String.check(Schema.isPattern(numericPattern)),
 );
+
+export const double = builtin("double", Schema.Finite);
+
+const calendarDay = (day: string) =>
+  /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(day) &&
+  !day.startsWith("0000") &&
+  Number.isFinite(Date.parse(day)) &&
+  new Date(day).toISOString().slice(0, 10) === day;
+
+export const date = builtin(
+  "date",
+  Schema.String.check(Schema.makeFilter(calendarDay)),
+);
+
+// A wall-clock value has no offset. Never round-trip it through a JS instant.
+export const timestamp = builtin(
+  "timestamp",
+  Schema.String.check(
+    Schema.isPattern(/^.{10} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?$/),
+    Schema.makeFilter((value) => calendarDay(value.slice(0, 10))),
+  ),
+);
+
+export const builtins = Object.freeze({
+  text,
+  int4,
+  int8,
+  numeric,
+  boolean: bool,
+  date,
+  timestamp,
+  double,
+} satisfies Record<SqlType, Column>);

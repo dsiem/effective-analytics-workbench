@@ -1,0 +1,8 @@
+command: ["node", "src/main.js"]
+env:
+  - name: ORDER_SOURCE
+    value: "databricks"
+  - name: APP_BIND_HOST
+    value: "0.0.0.0"
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: "warehouse"

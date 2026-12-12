@@ -1,10 +1,10 @@
 import { Result } from "effect";
+import * as Scalar from "./scalar.js";
 import {
-  isCanonicalNumeric,
+  isMeasure,
   sumColumns,
-  averageColumn,
-  operatorIssue,
-  operatorOutput,
+  averageColumns,
+  resolveOperator,
   operatorSql,
 } from "./scalar-operators.js";
 import {
@@ -17,6 +17,7 @@ import {
 import { SharedDefinitions } from "./shared-definitions.js";
 import { completed, evaluate, type Steps } from "./planner-traversal.js";
 import {
+  breakdownRows,
   columnValue,
   combineRows,
   distinctRows,
@@ -159,6 +160,19 @@ interface ScalarSql<A = Value> extends ColumnStorage {
   readonly value: ValueSql<A>;
 }
 type ScalarPlan = ScalarSql<Steps<Value>>;
+
+// DuckDB's exact decimal conversion needs a type witness for the whole
+// fallback list. Collect the leaves before generating any conversions.
+function fallbackValues(expression: Expression) {
+  const pending = [expression];
+  const values: Expression[] = [];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node._tag === "ScalarCall" && node.operator === "coalesce") {
+      pending.push(node.args[1], node.args[0]);
+    } else values.push(node);
+  }
+  return values;
+}
 
 interface ParameterUse extends ParameterOrigin {
   readonly id: symbol;
@@ -457,7 +471,11 @@ class Compiler {
             ]),
           );
         } else {
-          for (const [index, arg] of expression.args.entries()) {
+          const args =
+            this.dialect === "duckdb" && operator === "coalesce"
+              ? fallbackValues(expression)
+              : expression.args;
+          for (const [index, arg] of args.entries()) {
             operands.push(
               yield this.planScalar(arg, scope, [
                 ...path,
@@ -467,9 +485,8 @@ class Compiler {
             );
           }
         }
-        const issue = operatorIssue(operator, operands);
+        const { issue, column: output } = resolveOperator(operator, operands);
         if (issue) return fail("InvalidExpression", path, issue);
-        const output = operatorOutput(operator, operands);
         const { dialect } = this;
         return {
           ...output,
@@ -538,22 +555,21 @@ class Compiler {
         };
       case "sum":
       case "avg": {
-        if (!argument || !isCanonicalNumeric(argument))
+        if (!argument || !isMeasure(argument))
           return fail(
             "InvalidExpression",
             path,
             `${call.name} requires a canonical numeric argument`,
           );
         const output =
-          call.name === "sum" ? sumColumns[argument.sqlType] : averageColumn;
+          call.name === "sum"
+            ? sumColumns[argument.sqlType]
+            : averageColumns[argument.sqlType];
         return { ...output, value };
       }
       case "min":
       case "max":
-        if (
-          !argument ||
-          !["text", "int4", "int8", "numeric"].includes(argument.sqlType)
-        )
+        if (!argument || argument.sqlType === "boolean")
           return fail(
             "InvalidExpression",
             path,
@@ -686,6 +702,34 @@ class Compiler {
               right.build,
               this.alias,
             ),
+        };
+      }
+      case "Breakdowns": {
+        this.require("aggregate", path);
+        const input = yield this.plan(node.input, providers, path);
+        const group = this.projections(
+          fields,
+          node.group,
+          [[node.binder, input.fields]],
+          path,
+        );
+        const measures = this.projections(
+          fields,
+          node.projection,
+          [[node.aggregateScope, input.fields, "aggregate"]],
+          path,
+        );
+        const labels = Object.keys(node.group).map((value) =>
+          this.argument({ _tag: "Literal", column: Scalar.text, value }, path),
+        );
+        return {
+          fields,
+          order: "none",
+          keys: declaredKeys([]),
+          cardinality: input.cardinality === "zero" ? "zero" : "unbounded",
+          build: mapSelect(input.build, (query) =>
+            breakdownRows(query, group, measures, labels, this.alias),
+          ),
         };
       }
       case "GroupCount":

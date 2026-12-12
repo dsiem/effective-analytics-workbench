@@ -7,7 +7,7 @@ Inside this workspace, add `"@effective-analytics/query": "workspace:*"` to your
 
 ## Development
 
-Run `pnpm install --frozen-lockfile` at the repository root. Run the commands
+Run `pnpm install --frozen-lockfile` and `pnpm --filter @effective-analytics/sql-warehouse run build` at the repository root. Run the commands
 in this guide from `packages/query`. The library exports ESM and TypeScript
 declarations as `@effective-analytics/query`. Use `pnpm typecheck` for Effect diagnostics.
 
@@ -227,11 +227,61 @@ To provide the SQL client to an Effect service, import `layer as duckdbLayer` fr
 
 For an Effect service built with `Compute.layer`, use `Compute.Compute<"reports", "duckdb">` as its service type. Plans carry both the target ID and the dialect. DuckDB requires a binary database default collation for fixture keys and uses binary comparisons on physical text columns.
 
-DuckDB binds `Scalar.numeric` parameters and literals as `DECIMAL(28,9)`. Inputs must be finite and fit exactly within 19 integer and nine fractional digits. Numeric results decode to strings with the result column's scale. Decimal division returns nine fractional digits. Intermediate decimal calculations must fit DuckDB’s 38-digit precision limit. Physical `DECIMAL(p,s)` columns retain their declared scale, and inserts fail if a value would round. Integer division truncates toward zero.
+DuckDB binds `Scalar.numeric` parameters and literals as `DECIMAL(28,9)`. Inputs must be finite and fit exactly within 19 integer and nine fractional digits. Numeric results decode to strings with the result column's scale. Decimal division returns nine fractional digits. Intermediate decimal calculations must fit DuckDB’s 38-digit precision limit. Physical `DECIMAL(p,s)` columns retain their declared scale, and inserts fail if a value would round. When two decimal scales differ, `Q.coalesce` fails if DuckDB’s common type would round the selected value. Integer division truncates toward zero.
 
 Run returning inserts outside an existing DuckDB transaction. Compute owns the transaction so it can roll back a failed decode or cardinality check. Use `compute.write` for inserts inside a caller-owned transaction.
 
 `compute.stream` reads incrementally on a dedicated DuckDB connection. On a reserved connection or inside a transaction, DuckDB materializes the query result before delivering it in chunks. This lets the consumer run another query on the same connection between rows.
+
+## Run a report on a Databricks SQL warehouse
+
+Install the optional peer `@effective-analytics/sql-warehouse`. Given a
+`DatabricksClient` named `sql`, map each logical domain to a catalog. The
+adapter defaults to read-only Spark SQL and uses the client's credentials,
+deadlines and cancellation behavior.
+
+```ts
+import { Effect } from "effect";
+import { Provider, Q, Scalar } from "@effective-analytics/query";
+import * as Databricks from "@effective-analytics/query/databricks";
+
+const warehouse = Databricks.make(sql, { catalogs: { taxi: "workspace" } });
+const Trips = Q.relation("Trips", {
+  pickup_zip: Scalar.nullable(Scalar.text),
+});
+const counts = Q.from(Trips).pipe(
+  Q.groupCount(
+    (trip) => ({ zip: Q.coalesce(trip.pickup_zip, "Unknown") }),
+    "trips",
+  ),
+);
+const zones = Q.provide(
+  counts,
+  Provider.table(Trips, "taxi", ["demo", "trips"]),
+);
+
+const read = Effect.gen(function* () {
+  const reports = yield* warehouse.prepare({ zones });
+  return yield* reports.zones.all();
+});
+```
+
+For a one-off read, use `warehouse.run(zones)`. For repeated reads, run
+`prepare` once and keep the returned reports. Call `.all(input)` for a list
+or `.exactlyOne(input)` when the query must return one row. Omit the argument
+when there are no parameters. Inspect `.plan.sql` and `.plan.explanation` on
+each report. Preparation binds execution to the compute that planned it.
+
+Spark and Databricks share one catalog lookup per qualified table within
+each preparation. Every report checks its own source declarations. Prepare
+again to pick up schema changes. The lower-level `planTogether` also accepts
+commands and returns plans for explicit execution. Pass a full Spark target
+to `Databricks.make` to configure access and capabilities explicitly.
+
+Use this adapter for bounded reports. It collects inline JSON results and
+fails on truncation. For exports and paged reads use the warehouse client's
+Arrow and JSON page APIs. See [Taxi Workbench](../../docs/databricks-query.md)
+for independent plan and response caches and a statement budget.
 
 ## Run a query on Apache Spark SQL
 
@@ -319,14 +369,52 @@ const summary = Q.aggregate(
 
 The final callback chooses the output fields. Use `key` to project grouping expressions and a `rows` selector to build each aggregate argument. Pass `() => ({})` as the grouping callback for a global summary. It returns one row even when the input is empty. A keyed summary over empty input returns zero rows. Use `Q.where` on the summary to filter groups.
 
-| Aggregate                                  | Result                                                                        |
-| ------------------------------------------ | ----------------------------------------------------------------------------- |
-| `rows.count()` or `rows.count(selector)`   | A `bigint` counting all rows or all non-null selected values, respectively    |
-| `rows.sum(selector)`                       | A `bigint` for `int4` inputs, a decimal string for `int8` or `numeric` inputs |
-| `rows.avg(selector)`                       | A decimal string for any supported numeric input                              |
-| `rows.min(selector)`, `rows.max(selector)` | A value decoded with the input column's codec for text and numeric types      |
+| Aggregate                                  | Result                                                                                    |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `rows.count()` or `rows.count(selector)`   | A `bigint` counting all rows or all non-null selected values, respectively                |
+| `rows.sum(selector)`                       | A `bigint` for `int4`, a decimal string for `int8` or `numeric`, a number for `double`    |
+| `rows.avg(selector)`                       | A number for `double`, a decimal string for integer and decimal inputs                    |
+| `rows.min(selector)`, `rows.max(selector)` | A value decoded with the input column's codec for text, date, timestamp and numeric types |
 
 Aggregates with a selector skip null inputs. When the selector yields no non-null values, `count(selector)` returns `0n` and the other value aggregates return `null`.
+
+### Compare several breakdowns
+
+Use `Q.aggregate` to group by a combination of keys. Use `Q.breakdowns` to
+group by each key independently in one statement. For example, the following
+query counts sales by region and separately by price.
+
+```ts
+const measures = (rows: Q.AggregateRows<typeof sales>) => ({
+  sales: rows.count(),
+  units: Q.coalesce(
+    rows.sum((sale) => sale.units),
+    0n,
+  ),
+});
+const groups = eligible.pipe(
+  Q.breakdowns(
+    (sale) => ({ region: sale.region, price: sale.price }),
+    measures,
+  ),
+);
+const total = eligible.pipe(
+  Q.aggregate(
+    () => ({}),
+    ({ rows }) => measures(rows),
+  ),
+);
+```
+
+Each group has a `dimension` label (`"region" | "price"`), both keys and
+the measures. Inactive keys are null. Read the label to distinguish a real
+null group from an inactive key. Use at least one key and distinct names
+for keys, measures and the reserved `dimension` field. Empty input yields
+no groups and one total. Add `Q.orderBy` when order matters.
+
+The planner emits `GROUP BY GROUPING SETS`. Every group computes every
+measure. Separate reports can be cheaper when their inputs or measures
+differ substantially. Preparing several queries keeps them separate.
 
 ## Outer joins and set operations
 
@@ -360,12 +448,51 @@ Set operands must expose the same field names, SQL types and storage representat
 | Comparison                     | `Q.eq`, `Q.ne`, `Q.lt`, `Q.lte`, `Q.gt`, `Q.gte`                                                                                                                                   |
 | Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts SQL text patterns with `%` and `_` wildcards. |
 | Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                           |
+| Timestamp                      | `Q.dateOf(value)`, `Q.hour(value)`, `Q.timestampDiffSeconds(start, end)`                                                                                                           |
+| Null fallback                  | `Q.coalesce(value, fallback)`                                                                                                                                                      |
 
 Comparisons, ranges, membership tests, and `LIKE` take an expression first. You can pass direct values in the remaining positions, as in `Q.eq(row.tenant, "west")`, `Q.between(row.units, 1, 10)`, and `Q.like(row.name, "M%")`. The first expression's codec checks and encodes each direct value as a bound SQL argument. Direct values can be strings, numbers, bigints, booleans, or null, as allowed by that codec. Use `Q.literal` for object-valued codecs or to supply an explicit codec. Use `Q.param` for named inputs supplied at execution.
 
 SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. Use `Q.isNull(row.field)` to test for SQL null. A dynamically assembled list of predicates can be spread into `Q.and(...filters)` or `Q.or(...filters)`. With no operands, `Q.and()` yields true and `Q.or()` yields false. With one operand, both preserve its SQL truth value, including null. An empty membership list yields false.
 
+`Scalar.date` accepts calendar dates in `YYYY-MM-DD` format.
+`Scalar.timestamp` represents a local wall clock without a time zone
+(`TIMESTAMP_NTZ` on Spark). Use `YYYY-MM-DD HH:mm:ss` with optional fractional
+seconds up to six digits. SQL engines may omit trailing fractional zeros.
+`Q.dateOf(row.pickup)` extracts the calendar date and preserves nullability.
+Use ISO date output on PostgreSQL.
+
+`Scalar.double` supports finite floating-point values, comparisons and
+aggregates. Use `Scalar.numeric` for exact decimals. Use `Q.divide` for floating-point division.
+
 Arithmetic takes expressions such as columns, `Q.literal`, or `Q.param` with `int4`, `int8`, or `numeric` codecs. Mixed operands use the wider SQL type. Integer division truncates toward zero.
+
+`Q.divide` accepts a `double` expression and either another `double` or a number, as in `Q.divide(seconds, 60)`. Both forms return a `double`. It does not mix `double` with exact numeric types. A null operand produces null.
+
+`Q.hour(timestamp)` returns the wall-clock hour from 0 to 23 as `int4`. `Q.timestampDiffSeconds(start, end)` returns elapsed whole seconds as `double`, truncating fractional seconds toward zero. For example, a difference of -1.9 seconds returns -1. Both operations preserve null inputs and use timestamps without time zones.
+
+`Q.coalesce(value, fallback)` returns the first non-null value. A plain fallback such as `0` or `"Unknown"` binds as a literal of the first expression’s built-in type. Two expressions must have the same canonical SQL type and storage representation. The result uses that type's built-in codec and is non-nullable when either expression is non-nullable. A non-null default therefore removes null from the result type:
+
+```ts
+const trips = Q.values(
+  {
+    pickup: Scalar.timestamp,
+    dropoff: Scalar.timestamp,
+  },
+  [{ pickup: "2024-02-29 23:59:59.9", dropoff: "2024-03-01 00:00:01.1" }],
+);
+const duration = Q.aggregate(
+  trips,
+  () => ({}),
+  ({ rows }) => ({
+    seconds: Q.coalesce(
+      rows.avg((trip) => Q.timestampDiffSeconds(trip.pickup, trip.dropoff)),
+      0,
+    ),
+  }),
+);
+// yield* compute.run(duration) → [{ seconds: 1 }]
+```
 
 Keep DuckDB’s `error_on_division_by_zero` and Spark’s `spark.sql.ansi.enabled` set to `true` so integer division and remainder raise an error for a non-null dividend and a zero divisor, as PostgreSQL does.
 
@@ -389,7 +516,7 @@ const namesById = Q.from(Users).pipe(
 ```
 
 - `Q.select`, `Q.where`, `Q.innerJoin`, `Q.groupCount`, `Q.orderBy` and `Q.take` construct inspectable syntax. Each callback runs once against symbolic columns. The join's projection names the result fields. Choose a single literal name for the count field. If a computed group key has the same name, planning fails with a `PlanningError` at that key. An empty grouping key produces a global count, including zero on empty input.
-- `Scalar.int4`, `Scalar.int8`, `Scalar.numeric`, `Scalar.text` and `Scalar.bool` describe SQL values. `Scalar.numeric` reads and writes exact decimal strings. `Scalar.nullable` admits SQL null. `Q.isNull` tests for null.
+- `Scalar.int4`, `Scalar.int8`, `Scalar.numeric`, `Scalar.text` and `Scalar.bool` describe SQL values alongside `Scalar.date`, `Scalar.timestamp` and `Scalar.double`. `Scalar.numeric` reads and writes exact decimal strings. `Scalar.nullable` admits SQL null. `Q.isNull` tests for null.
 - `Scalar.make(sqlType, schema)` adds an application codec. For `int8` the wire representation is decimal text, preserving the full signed 64-bit range. Parameter encoders and result decoders run in the caller's Effect context. Keep object-valued literals immutable when using custom codecs.
 - A custom scalar has its own storage representation. Reuse its declaration for provider fields, SQL equality and insert targets. Two codecs can explicitly declare the same representation with the third argument to `Scalar.make`. For example, a string refinement that preserves PostgreSQL text can pass `Scalar.text.representation`. Sharing a representation asserts that equal application values have compatible stored meanings. Use a provider projection to convert values that use a different encoding. To deliberately read the existing SQL value in a different representation, project `Q.reinterpret(row.field, destination)`. The SQL type must match and the destination must admit any source nulls. The expression leaves the stored value intact. Nullable descriptors retain their column's representation. They handle SQL null before invoking the wrapped codec, so a custom fallback cannot turn a missing outer-join value into an application value.
 - `Q.Input<typeof query>`, `Q.Row<typeof query>` and `Q.Needs<typeof query>` expose inferred contracts. Reuse a parameter declaration wherever its value is shared. The planner reports independent declarations with the same parameter name. If the query is chosen at runtime, supply the inputs and codec services needed by every possible branch.
@@ -412,6 +539,7 @@ When a query uses the same repeatable fixture-backed relation more than once in 
 | Operation                                     | Behavior                                                                                                                                          |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `compute.run(query, input?)`                  | Plans and executes a read. Pass the input object when the query declares parameters.                                                              |
+| `compute.prepare({ name: query })`            | Returns named reads with `.all(input?)`, `.exactlyOne(input?)` and `.plan`. Inputs are required for parameterized reads.                          |
 | `compute.execute(plan, input)`                | Returns decoded rows for a read or a returning insert. A returning insert decodes its rows before its transaction can commit.                     |
 | `compute.exactlyOne(plan, input)`             | Requires one result row. A returning insert rolls back if the count or decoder fails. PostgreSQL uses a savepoint inside an existing transaction. |
 | `compute.write(plan, input)`                  | Executes an insert without `RETURNING` and returns void. Row consumption methods reject this kind of plan before execution.                       |

@@ -32,6 +32,38 @@ export function inlineResult(rows: readonly Row[], rowLimit = rows.length) {
   };
 }
 
+export const tripCatalog = [
+  {
+    json_metadata: JSON.stringify({
+      columns: Object.entries({
+        tpep_pickup_datetime: "timestamp_ntz",
+        tpep_dropoff_datetime: "timestamp_ntz",
+        trip_distance: "double",
+        fare_amount: "double",
+        pickup_zip: "string",
+      }).map(([name, type]) => ({
+        name,
+        nullable: true,
+        type:
+          type === "string"
+            ? { name: type, collation: "UTF8_BINARY" }
+            : { name: type },
+      })),
+    }),
+  },
+];
+
+function defaultRows(statement: string) {
+  if (statement.startsWith("DESCRIBE TABLE")) return tripCatalog;
+  if (/MIN\(tpep_pickup_datetime\)/.test(statement))
+    return [{ from: "2016-01-01", to: "2016-12-31", trips: 10 }];
+  if (statement.includes("AS `avg_duration`"))
+    return [
+      { trips: 0, revenue: 0, avg_fare: 0, avg_distance: 0, avg_duration: 0 },
+    ];
+  return [];
+}
+
 // Exercise the real SQL adapter without a workspace or signed storage endpoint.
 export const warehouseFetch = (
   beforeStatement: (
@@ -74,13 +106,7 @@ export const warehouseFetch = (
       return Response.json({
         statement_id: id,
         status: { state: "SUCCEEDED" },
-        ...inlineResult(
-          result ??
-            (/MIN\(tpep_pickup_datetime\)/.test(statement)
-              ? [{ from: "2016-01-01", to: "2016-12-31", trips: 10 }]
-              : []),
-          row_limit,
-        ),
+        ...inlineResult(result ?? defaultRows(statement), row_limit),
       });
     }
     assert.equal(format, "ARROW_STREAM");

@@ -18,6 +18,7 @@ import {
   ExecutionError,
   invalid,
   makePlans,
+  prepareReads,
   type Operations,
   type TargetPlan,
   type TargetDialect,
@@ -121,7 +122,12 @@ export function make<
   ) =>
     consume(plan, input, (rows, decodeRow) => Effect.forEach(rows, decodeRow));
 
+  const exactlyOne = <Q extends Query | Returning>(
+    plan: Plan<Q, Target, D>,
+    input: unknown,
+  ) => consume(plan, input, decodeExactlyOne);
   return {
+    prepare: prepareReads(() => planDynamic, executeRows, exactlyOne),
     plan: planDynamic,
     planDynamic,
     run: (query, ...[input = {}]) =>
@@ -139,7 +145,7 @@ export function make<
         yield* sql.unsafe(program.sql, args);
       }),
     execute: executeRows,
-    exactlyOne: (plan, input) => consume(plan, input, decodeExactlyOne),
+    exactlyOne,
     stream: (plan, input) =>
       Stream.unwrap(
         Effect.gen(function* () {

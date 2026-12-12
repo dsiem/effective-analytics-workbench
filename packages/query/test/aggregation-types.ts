@@ -153,3 +153,68 @@ export type GroupPipeline = [
 
 // @ts-expect-error The count alias cannot duplicate a grouping field.
 teams.pipe(Q.groupCount((row) => ({ team: row.team }), "team"));
+
+const measurements = Q.values(
+  {
+    instant: Scalar.nullable(Scalar.timestamp),
+    amount: Scalar.double,
+  },
+  [],
+);
+const daily = Q.aggregate(
+  measurements,
+  (row) => ({ day: Q.dateOf(row.instant) }),
+  ({ key, rows }) => ({
+    day: key.day,
+    total: rows.sum((row) => row.amount),
+    average: rows.avg((row) => row.amount),
+  }),
+);
+export type Daily = Assert<
+  Equal<
+    Q.Row<typeof daily>,
+    {
+      readonly day: string | null;
+      readonly total: number | null;
+      readonly average: number | null;
+    }
+  >
+>;
+// @ts-expect-error a calendar date is not a timestamp
+Q.dateOf(Q.param("date", Scalar.date));
+// @ts-expect-error approximate and exact measures are distinct
+Q.eq(Q.param("amount", Scalar.double), Q.param("exact", Scalar.numeric));
+
+const byTime = measurements.pipe(
+  Q.where((row) => Q.gt(row.amount, Q.param("min", Scalar.double))),
+  Q.breakdowns(
+    (row) => ({ day: Q.dateOf(row.instant), amount: row.amount }),
+    (rows) => ({ count: rows.count() }),
+  ),
+);
+export type ByTime = [
+  Assert<Equal<Q.Input<typeof byTime>, { readonly min: number }>>,
+  Assert<
+    Equal<
+      Q.Row<typeof byTime>,
+      {
+        readonly dimension: "day" | "amount";
+        readonly day: string | null;
+        readonly amount: number | null;
+        readonly count: bigint;
+      }
+    >
+  >,
+];
+Q.breakdowns(
+  measurements,
+  // @ts-expect-error The dimension name identifies the active grouping.
+  (r) => ({ dimension: r.amount }),
+  (rows) => ({ n: rows.count() }),
+);
+Q.breakdowns(
+  measurements,
+  (r) => ({ amount: r.amount }),
+  // @ts-expect-error A measure cannot overwrite a dimension.
+  (rows) => ({ amount: rows.count() }),
+);

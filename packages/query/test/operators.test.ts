@@ -423,6 +423,19 @@ test("planner rejects dynamic operator type and representation mismatches", () =
     Q.add(customInt, customInt),
     // @ts-expect-error JavaScript can supply a text arithmetic operand.
     Q.divide(one, text),
+    // @ts-expect-error JavaScript can supply a number to hour.
+    Q.hour(one),
+    Q.timestampDiffSeconds(
+      Q.literal(Scalar.timestamp, "2024-01-01 00:00:00"),
+      // @ts-expect-error JavaScript can supply an invalid timestamp difference.
+      one,
+    ),
+    // @ts-expect-error Floating division requires a double denominator.
+    Q.divide(Q.literal(Scalar.double, 1.5), one),
+    // @ts-expect-error COALESCE cannot combine different SQL types.
+    Q.coalesce(nullInt, Q.literal(Scalar.double, 1.5)),
+    // @ts-expect-error COALESCE cannot discard a custom storage representation.
+    Q.coalesce(customInt, one),
   ];
   for (const expression of expressions)
     invalid(Q.select(seed, () => ({ value: expression })).node);
@@ -447,6 +460,16 @@ test("operator scope and output descriptors are checked recursively", () => {
   invalid({ ...query.node, fields: { value: Scalar.bool } });
   const nullable = Q.select(seed, () => ({ value: Q.add(nullInt, one) }));
   invalid({ ...nullable.node, fields: { value: Scalar.int4 } });
+  const nullableDouble = Q.literal(Scalar.nullable(Scalar.double), null);
+  const fallback = Q.select(seed, () => ({
+    value: Q.coalesce(nullableDouble, nullableDouble),
+  }));
+  invalid({ ...fallback.node, fields: { value: Scalar.double } });
+  const at = Q.literal(Scalar.timestamp, "2024-01-01 00:00:00");
+  const elapsed = Q.select(seed, () => ({
+    value: Q.timestampDiffSeconds(at, at),
+  }));
+  invalid({ ...elapsed.node, fields: { value: Scalar.int4 } });
   const raw = Q.select(seed, () => ({ value: Q.and(truth, truth) }));
   assert.equal(raw.node._tag, "Select");
   if (raw.node._tag === "Select") {

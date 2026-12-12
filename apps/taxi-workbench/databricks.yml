@@ -29,9 +29,9 @@ sync:
     - ../../docs/
     - ../../scripts/
     - ../../test/
+    - ../../apps/order-insights/
     - ../../apps/query-playground/
     - ../../apps/table-playground/
-    - ../../packages/query/
     - scripts/
     - test/
     - README.md
